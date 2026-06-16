@@ -11,15 +11,19 @@ import (
 	"sort"
 )
 
+// defaultLibDirs is the search path used when no --lib-dir flag is given.
+var defaultLibDirs = []string{"/lib", "/lib64", "/usr/lib", "/usr/lib64", "/usr/local/lib"}
+
 // Dep is one shared library referenced by one binary.
 type Dep struct {
 	Binary  string `json:"binary"`
 	Library string `json:"library"`
+	Missing bool   `json:"missing"`
 }
 
 // scanTree walks every root and collects dependencies for each regular file
 // that parses as a binary. Anything else is skipped quietly.
-func scanTree(roots []string) ([]Dep, error) {
+func scanTree(roots, libDirs []string) ([]Dep, error) {
 	var out []Dep
 	seen := make(map[string]bool)
 	for _, root := range roots {
@@ -28,7 +32,7 @@ func scanTree(roots []string) ([]Dep, error) {
 			return nil, err
 		}
 		if !info.IsDir() {
-			deps, derr := depsForFile(root)
+			deps, derr := depsForFile(root, libDirs)
 			if derr == nil {
 				out = append(out, deps...)
 			}
@@ -42,7 +46,7 @@ func scanTree(roots []string) ([]Dep, error) {
 				return nil
 			}
 			seen[path] = true
-			deps, derr := depsForFile(path)
+			deps, derr := depsForFile(path, libDirs)
 			if derr != nil {
 				return nil
 			}
@@ -57,7 +61,9 @@ func scanTree(roots []string) ([]Dep, error) {
 	return out, nil
 }
 
-func depsForFile(path string) ([]Dep, error) {
+// depsForFile returns one Dep per imported library, marking entries the search
+// path cannot resolve.
+func depsForFile(path string, libDirs []string) ([]Dep, error) {
 	names, err := importNames(path)
 	if err != nil {
 		return nil, err
@@ -67,7 +73,8 @@ func depsForFile(path string) ([]Dep, error) {
 		if name == "" {
 			continue
 		}
-		deps = append(deps, Dep{Binary: path, Library: name})
+		_, ok := resolveLib(name, libDirs)
+		deps = append(deps, Dep{Binary: path, Library: name, Missing: !ok})
 	}
 	return deps, nil
 }
@@ -87,6 +94,50 @@ func importNames(path string) ([]string, error) {
 		return f.ImportedLibraries()
 	}
 	return nil, fmt.Errorf("%s: not an elf, macho or pe binary", path)
+}
+
+// resolveLib looks for name inside dirs, in the order given.
+func resolveLib(name string, dirs []string) (string, bool) {
+	if filepath.IsAbs(name) {
+		if isFile(name) {
+			return name, true
+		}
+		return "", false
+	}
+	for _, dir := range dirs {
+		candidate := filepath.Join(dir, name)
+		if isFile(candidate) {
+			return candidate, true
+		}
+	}
+	return "", false
+}
+
+func isFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular()
+}
+
+// filterMissing keeps only unresolved rows when onlyMissing is set.
+func filterMissing(deps []Dep, onlyMissing bool) []Dep {
+	if !onlyMissing {
+		return deps
+	}
+	out := make([]Dep, 0, len(deps))
+	for _, d := range deps {
+		if d.Missing {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// formatDep renders one row for the plain text report.
+func formatDep(d Dep) string {
+	if d.Missing {
+		return fmt.Sprintf("%s -> %s (missing)", d.Binary, d.Library)
+	}
+	return fmt.Sprintf("%s -> %s", d.Binary, d.Library)
 }
 
 func sortDeps(deps []Dep) {
